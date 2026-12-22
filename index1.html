@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ôn luyện nội bộ</title>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<style>
+  body{font-family:system-ui,Segoe UI,sans-serif;background:#f6f7fb;color:#282e3e;margin:0}
+  main{max-width:760px;margin:auto;padding:20px}
+  .card{background:#fff;border-radius:12px;padding:20px;margin:12px 0;box-shadow:0 2px 8px #0001}
+  button,select{font:inherit;padding:10px 16px;border-radius:8px;border:1px solid #d0d4e0;background:#fff;cursor:pointer}
+  button.primary{background:#4255ff;color:#fff;border-color:#4255ff}
+  .opt{display:block;width:100%;text-align:left;margin:8px 0}
+  .picked{border:2px solid #4255ff;background:#eef0ff}
+  .right{border:2px solid #18a558;background:#e6f7ed}
+  .wrong{border:2px solid #d93025;background:#fdeceb}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+  .flash{min-height:220px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:1.25rem;cursor:pointer}
+  small{color:#6b7280}
+</style>
+</head>
+<body>
+<main>
+  <h2>📘 Ôn luyện nội bộ</h2>
+  <div class="card">
+    <label>Thư viện đề (.xlsx): <input type="file" id="file" accept=".xlsx,.xls"></label>
+    <p><small id="info">Chưa có dữ liệu.</small></p>
+    <div class="row" style="justify-content:flex-start">
+      <select id="mon"></select>
+      <select id="bac"></select>
+      <label><input type="checkbox" id="instant" checked> Chấm ngay</label>
+      <label><input type="checkbox" id="seq"> Làm lần lượt</label>
+    </div>
+    <p style="margin:8px 0 0"><small id="seqinfo"></small>
+      <button id="reset" style="padding:4px 10px;display:none" onclick="resetSeq()">Về câu đầu</button></p>
+    <p class="row" style="justify-content:flex-start">
+      <button class="primary" id="bquiz" onclick="start('quiz')">Làm 60 câu</button>
+      <button onclick="start('flash')">Thẻ ghi nhớ</button>
+      <button onclick="start('quiz',true)">Ôn câu sai</button>
+    </p>
+  </div>
+  <div id="app"></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} };
+const clean = s => String(s ?? '').normalize('NFC').replace(/<\/?su[bp]>/g, '').replace(/\s+/g, ' ').trim();
+const keyOf = s => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+const PER = 60;                       // số câu mỗi lần thi
+let bank = load('bank', []);
+let seqPos = load('seq', {});         // vị trí đã làm tới, theo từng cặp môn|bậc
+let wrong = new Set(load('wrong', []));
+let S = null; // lượt làm hiện tại
+
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+}
+function shuffle(a) {
+  a = [...a];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/* ---------- Đọc Excel ---------- */
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const wb = XLSX.read(await f.arrayBuffer());
+    const list = [], seen = new Set();
+    let skipped = 0, dup = 0;
+    for (const name of wb.SheetNames) {
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], {header: 1, raw: false, defval: ''});
+      const h = rows.findIndex(r => r.some(c => clean(c).toLowerCase() === 'nội dung câu hỏi'));
+      if (h < 0) continue;
+      const head = Array.from(rows[h], c => clean(c).toLowerCase());
+      const cQ = head.indexOf('nội dung câu hỏi');
+      const cA = head.indexOf('đáp án');                 // cột "Đáp án" ĐẦU TIÊN (1-4)
+      const cM = head.lastIndexOf('loại chuyên môn');    // cột môn học chi tiết
+      const cB = head.findIndex(x => x.startsWith('bậc'));
+      const cO = head.map((x, i) => x.startsWith('phương án lựa chọn') ? i : -1).filter(i => i >= 0);
+
+      for (const r of rows.slice(h + 1)) {
+        const q = clean(r[cQ]);
+        if (!q) continue;
+        const raw = cO.map(i => clean(r[i]));
+        const ans = parseInt(r[cA], 10) - 1;
+        const opts = raw.map((t, i) => ({t, ok: i === ans})).filter(o => o.t);
+        if (opts.length < 2 || !opts.some(o => o.ok)) { skipped++; continue; }
+        const key = keyOf(q) + '|' + opts.map(o => keyOf(o.t)).join('|');
+        if (seen.has(key)) { dup++; continue; }
+        seen.add(key);
+        list.push({key, q, opts, mon: clean(r[cM]) || 'Khác', bac: clean(r[cB])});
+      }
+    }
+    if (!list.length) throw new Error('Không tìm thấy câu hỏi hợp lệ.');
+    bank = list;
+    save('bank', bank);
+    init(`Đã bỏ ${skipped} câu thiếu đáp án, ${dup} câu trùng.`);
+  } catch (err) {
+    alert('Lỗi đọc file: ' + err.message);
+  }
+};
+
+function init(note = '') {
+  if (!bank.length) return;
+  $('info').textContent = `Đang có ${bank.length} câu. ${note}`;
+  const fill = (id, label, values) => $(id).replaceChildren(
+    el('option', {value: ''}, label),
+    ...values.map(v => el('option', {value: v}, v)));
+  fill('mon', 'Tất cả môn', [...new Set(bank.map(x => x.mon))].sort());
+  fill('bac', 'Tất cả bậc', [...new Set(bank.map(x => x.bac))].filter(Boolean).sort());
+  showSeq();
+}
+$('bquiz').textContent = `Làm ${PER} câu`;
+$('mon').onchange = $('bac').onchange = $('seq').onchange = () => showSeq();
+
+/* ---------- Làm lần lượt ---------- */
+function getPool(onlyWrong = false) {
+  const mon = $('mon').value, bac = $('bac').value;
+  return bank.map((x, idx) => ({x, idx}))
+    .filter(({x}) => (!mon || x.mon === mon) && (!bac || x.bac === bac)
+                  && (!onlyWrong || wrong.has(x.key)));
+}
+const seqKey = () => `${$('mon').value}|${$('bac').value}`;
+// Thứ tự lần lượt: bậc 1 → 3, trong cùng bậc theo thứ tự trong file Excel
+const seqOrder = pool => pool.slice().sort((a, b) =>
+  String(a.x.bac).localeCompare(String(b.x.bac), 'vi', {numeric: true}) || a.idx - b.idx).map(p => p.x);
+function showSeq() {
+  const on = $('seq').checked, n = getPool().length, p = seqPos[seqKey()] || 0;
+  $('reset').style.display = on ? '' : 'none';
+  $('seqinfo').textContent = !on ? '' : !n ? '' :
+    p >= n ? `Đã làm hết ${n} câu. Lần tới sẽ quay lại từ câu 1.`
+           : `Lần tới làm từ câu ${p + 1}/${n}.`;
+}
+function resetSeq() {
+  delete seqPos[seqKey()];
+  save('seq', seqPos);
+  showSeq();
+}
+function advanceSeq() {
+  if (!S || !S.seq || S.seq.saved) return;
+  S.seq.saved = true;
+  seqPos[S.seq.key] = S.seq.next;
+  save('seq', seqPos);
+  showSeq();
+}
+
+/* ---------- Tạo lượt làm ---------- */
+const FIXED = /(^|\s)[abcd]\s*(và|,|&)\s*[abcd]($|[\s.,])|tất cả|cả [234a-d]|phương án|đáp án|ý trên|câu [abcd]|^[abcd]\./i;
+
+function start(mode, onlyWrong = false) {
+  if (!bank.length) return alert('Hãy chọn file Excel trước.');
+  const pool = getPool(onlyWrong).map(p => p.x);
+  if (!pool.length) return alert('Không có câu nào phù hợp.');
+  const useSeq = $('seq').checked && !onlyWrong;
+  let list, seq = null;
+  if (useSeq) {
+    const all = seqOrder(getPool()), key = seqKey();
+    let from = seqPos[key] || 0;
+    if (from >= all.length) from = 0;            // làm hết thì quay lại từ đầu
+    list = all.slice(from, from + PER);
+    seq = {key, from, total: all.length, next: from + list.length};
+  } else {
+    list = shuffle(pool).slice(0, PER);
+  }
+  const items = list.map(x =>
+    ({...x, opts: x.opts.some(o => FIXED.test(o.t)) ? x.opts : shuffle(x.opts)}));
+  S = {mode, items, i: 0, picks: [], done: false, flipped: false, instant: $('instant').checked, seq};
+  render();
+}
+
+function go(d) {
+  S.i = Math.min(Math.max(S.i + d, 0), S.items.length - 1);
+  S.flipped = false;
+  if (S.mode === 'flash' && S.i === S.items.length - 1) advanceSeq();
+  render();
+}
+function pick(n) {
+  if (!S || S.done || S.mode !== 'quiz' || n >= S.items[S.i].opts.length) return;
+  if (S.instant && S.picks[S.i] !== undefined) return;
+  S.picks[S.i] = n;
+  if (S.instant) mark(S.i);
+  render();
+}
+function mark(i) {
+  const x = S.items[i];
+  x.opts[S.picks[i]]?.ok ? wrong.delete(x.key) : wrong.add(x.key);
+  save('wrong', [...wrong]);
+}
+function submit() {
+  const left = S.items.filter((_, i) => S.picks[i] === undefined).length;
+  if (left && !confirm(`Còn ${left} câu chưa làm. Vẫn nộp bài?`)) return;
+  S.items.forEach((_, i) => mark(i));
+  S.done = true;
+  advanceSeq();
+  render();
+}
+
+/* ---------- Hiển thị ---------- */
+const letter = i => 'ABCD'[i];
+
+function options(x, i, reveal) {
+  return x.opts.map((o, n) => {
+    const cls = reveal ? (o.ok ? 'right' : S.picks[i] === n ? 'wrong' : '')
+                       : (S.picks[i] === n ? 'picked' : '');
+    return el('button', {className: 'opt ' + cls, onclick: () => i === S.i && pick(n)},
+              `${letter(n)}. ${o.t}`);
+  });
+}
+const nav = (...extra) => el('div', {className: 'row'},
+  el('button', {onclick: () => go(-1)}, '← Trước'), ...extra,
+  el('button', {onclick: () => go(1)}, 'Sau →'));
+
+function render() {
+  const app = $('app'), x = S.items[S.i];
+  const pos = S.seq ? ` (câu ${S.seq.from + S.i + 1}/${S.seq.total} trong tất cả)` : '';
+  const title = el('small', {}, `Câu ${S.i + 1}/${S.items.length}${pos} · ${x.mon} · Bậc ${x.bac}`);
+
+  if (S.done) {
+    const score = S.items.filter((q, i) => q.opts[S.picks[i]]?.ok).length;
+    app.replaceChildren(
+      el('div', {className: 'card'},
+        el('h2', {}, `Kết quả: ${score}/${S.items.length} (${Math.round(score / S.items.length * 100)}%)`),
+        el('button', {className: 'primary', onclick: () => start('quiz')},
+           S.seq ? (S.seq.next >= S.seq.total ? 'Làm lại từ câu 1' : `Làm tiếp từ câu ${S.seq.next + 1}`) : 'Làm đề mới')),
+      ...S.items.map((q, i) => el('div', {className: 'card'},
+        el('b', {}, `Câu ${i + 1}. ${q.q}`), ...options(q, i, true))));
+    return;
+  }
+
+  if (S.mode === 'flash') {
+    const text = S.flipped ? x.opts.find(o => o.ok).t : x.q;
+    app.replaceChildren(title,
+      el('div', {className: 'card flash' + (S.flipped ? ' right' : ''),
+                 onclick: () => { S.flipped = !S.flipped; render() }}, text),
+      nav(el('small', {}, 'Bấm thẻ hoặc phím Space để lật')));
+    return;
+  }
+
+  const answered = S.picks.filter(p => p !== undefined).length;
+  app.replaceChildren(
+    el('div', {className: 'card'}, title, el('h3', {}, x.q),
+      ...options(x, S.i, S.instant && S.picks[S.i] !== undefined)),
+    nav(el('button', {className: 'primary', onclick: submit},
+           `Nộp bài (${answered}/${S.items.length})`)));
+}
+
+document.addEventListener('keydown', e => {
+  if (!S || S.done || ['INPUT', 'SELECT', 'BUTTON'].includes(e.target.tagName)) return;
+  if (e.key >= '1' && e.key <= '4') pick(+e.key - 1);
+  if (e.key === 'ArrowLeft') go(-1);
+  if (e.key === 'ArrowRight') go(1);
+  if (e.key === ' ' && S.mode === 'flash') { e.preventDefault(); S.flipped = !S.flipped; render(); }
+});
+
+init();
+</script>
+</body>
+</html>
